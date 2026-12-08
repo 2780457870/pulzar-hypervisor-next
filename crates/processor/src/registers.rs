@@ -4,7 +4,8 @@
 //! features on, and a bit for a feature the processor does not have is
 //! reserved: setting it faults, and a control block whose guest state holds one
 //! is refused at entry. Which bits those are is not a fixed mask — it is a
-//! feature query per bit — so the answer is computed here, from `CPUID`, once.
+//! feature query per bit. An active `EFER.NXE` also proves NX support on
+//! firmware that masks it in `CPUID`.
 //!
 //! Only bits whose feature the architecture names a `CPUID` flag for are
 //! implemented conditionally. The one bit with no flag, `CR4.PCE`, exists on
@@ -15,7 +16,10 @@ use raw_cpuid::{
     FeatureInfo, ProcessorCapacityAndFeatureInfo, native_cpuid::cpuid_count,
 };
 use spin::Once;
-use x86_64::registers::{control::Cr4Flags, model_specific::EferFlags};
+use x86_64::registers::{
+    control::Cr4Flags,
+    model_specific::{Efer, EferFlags},
+};
 
 /// The bits of `CR4` and the extended feature register this processor
 /// implements, which are the bits a guest may set in either.
@@ -28,12 +32,14 @@ pub struct Implemented {
 }
 
 impl Implemented {
-    /// Asks `CPUID` for the feature behind every bit.
+    /// Reads the feature leaves and, in firmware, whether NXE is already set.
     fn read() -> Self {
         let leaves = Leaves::read();
+        let nxe_active =
+            cfg!(target_os = "uefi") && Efer::read().contains(EferFlags::NO_EXECUTE_ENABLE);
         Self {
             cr4: leaves.cr4(),
-            efer: leaves.efer(),
+            efer: leaves.efer(nxe_active),
         }
     }
 }
@@ -130,7 +136,7 @@ impl Leaves {
     }
 
     /// The bits of the extended feature register this processor implements.
-    fn efer(&self) -> u64 {
+    fn efer(&self, nxe_active: bool) -> u64 {
         let extended = |has: fn(&ExtendedProcessorFeatureIdentifiers) -> bool| {
             self.extended.as_ref().is_some_and(has)
         };
@@ -154,7 +160,8 @@ impl Leaves {
                 ),
                 (
                     EferFlags::NO_EXECUTE_ENABLE.bits(),
-                    extended(ExtendedProcessorFeatureIdentifiers::has_execute_disable),
+                    nxe_active
+                        || extended(ExtendedProcessorFeatureIdentifiers::has_execute_disable),
                 ),
                 (
                     EferFlags::SECURE_VIRTUAL_MACHINE_ENABLE.bits(),
@@ -266,7 +273,16 @@ mod tests {
     //! The fold every mask is built with: what is always there, plus each bit
     //! whose feature is present and none whose feature is not.
 
-    use super::granted;
+    use super::{EferFlags, Leaves, granted};
+
+    #[test]
+    fn active_nxe_is_implemented_even_when_cpuid_masks_nx() {
+        let mut leaves = Leaves::read();
+        leaves.extended = None;
+        let nxe = EferFlags::NO_EXECUTE_ENABLE.bits();
+        assert_eq!(leaves.efer(false) & nxe, 0);
+        assert_eq!(leaves.efer(true), leaves.efer(false) | nxe);
+    }
 
     #[test]
     fn only_present_features_grant_their_bits() {
