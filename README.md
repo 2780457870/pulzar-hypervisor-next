@@ -54,7 +54,7 @@ pulzar underneath.
 | **Device identity** | A keyed, format-preserving transform replaces identifying strings with ones of the same shape: NVMe identify data, network interfaces' factory addresses, DIMM SPD serials through an SMBus proxy, and the firmware's SMBIOS identity tables. `dimm` turns off the DIMM/SMBus part and keeps native controller access. |
 | **Crash report** | When pulzar cannot go on, it stops the machine where it stands, freezes every other processor, and draws what it knows — cause, per-processor exit history, memory around the fault — on whatever screen it can take over, as text and as QR codes. `no-crash` removes the report and lets a guest triple fault reset the machine. |
 | **Hypercall interface** | A versioned `VMMCALL` interface that needs no driver and no privilege: a tool inside the guest issues the instruction from an ordinary process. It serves the debugging tools in `tools/`. |
-| **Performance counters** | The guest sees counters that measure its own work, not the hypervisor's. `pmu-passthrough` leaves the machine's counters to the guest untouched. |
+| **Performance counters** | The guest's programmable counters measure its own work. A firmware-locked retired-instructions counter stays native and includes host instructions. `pmu-passthrough` leaves all counters native. |
 | **Idle** | The guest's `HLT` and `MWAIT` enter the machine's real ACPI idle states, so an idle guest idles the hardware. |
 | **ACPI** | uACPI parses the firmware's tables at boot; the namespace answers the guest's platform queries. |
 | **Windows address spaces** | With the `ntos` tool's offsets, pulzar follows `CR3` writes and attributes each address space a Windows kernel loads to the process that owns it. |

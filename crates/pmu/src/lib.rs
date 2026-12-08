@@ -12,8 +12,8 @@
 //! them, rather than as the processor would read them. How, and where the
 //! counters are kept while it happens, is the `state` module's.
 //!
-//! Nothing is counted here on the guest's behalf: what the hardware counts is
-//! what the guest reads.
+//! A read-only retired-instructions counter stays native and includes host
+//! instructions. The programmable counters retain their guest qualifiers.
 //!
 //! # What the rest of the hypervisor calls
 //!
@@ -130,8 +130,7 @@ pub fn install() -> Result<(), CpuError> {
 
 /// Takes over this processor's counters for its guest.
 ///
-/// Before the processor first enters the guest: from here on the machine
-/// counts only what the guest runs.
+/// Called before the processor first enters the guest.
 pub fn claim() {
     if let Some(slot) = slot() {
         let mut held = slot.state.lock();
