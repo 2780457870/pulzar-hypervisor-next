@@ -260,6 +260,14 @@ fn boot(
         screen,
     };
     let handoff = publish(&space, inputs, firmware)?;
+    // The guest starts at the portal's physical address under firmware's own
+    // page tables, where firmware may have reserved the chunk no-execute. Open
+    // the leaves that describe the portal, or the guest's first instruction
+    // fetch faults before it can run anything. The nested tables it will run
+    // under still deny it execution of the rest of the chunk.
+    let portal = VirtAddr::new(chunk_base.as_u64() + chunk::PORTAL_OFFSET);
+    space.permit_execution(portal, chunk::PORTAL_SIZE)?;
+    info!("loader: portal at {portal:#x} opened for execution in firmware's page tables");
     let entry = VirtAddr::new(image.entry(placement.image_base.as_u64()));
     info!(
         "loader: entering hypervisor at {entry:#x}, stack top {stack_top:#x}, handoff {handoff:#x}"

@@ -63,6 +63,7 @@ use log::{info, warn};
 use processor::Features;
 use x86_64::{
     PhysAddr, VirtAddr,
+    instructions::tlb,
     registers::control::{Cr3, Cr3Flags},
     structures::paging::{
         Mapper, Page, PageSize, PageTable, PageTableFlags, PhysFrame, Size1GiB, Size2MiB, Size4KiB,
@@ -715,6 +716,68 @@ impl AddressSpace {
         outcome.and(announced)
     }
 
+    /// Clears the no-execute bit from the leaves that describe `len` bytes at
+    /// `virt`, leaving where they map and every other permission as it was.
+    ///
+    /// For memory this space did not map itself: the portal, which firmware
+    /// reserved and may have marked no-execute, but which the guest has to
+    /// fetch from under firmware's own page tables before it has any of its
+    /// own. Only the leaves already describing the range change; nothing is
+    /// mapped, unmapped or allocated.
+    ///
+    /// A leaf larger than 4 KiB is cleared whole. Splitting it would have to
+    /// put the new table outside the chunk, which this crate has no claim on,
+    /// or inside it, where the nested tables hide the chunk from the guest and
+    /// the guest would read the table as zeroes. Execution of the chunk is
+    /// bounded by those tables instead, which show the guest the portal's code
+    /// and nothing else of the chunk as executable.
+    ///
+    /// Every page of the range is proved described before the first entry
+    /// changes. Translations are dropped on the calling processor, which is
+    /// enough because the loader calls this before the space is active
+    /// anywhere.
+    ///
+    /// # Errors
+    ///
+    /// [`PagingError::EmptyRegion`] for a zero length,
+    /// [`PagingError::Misaligned`] unless `virt` is frame-aligned,
+    /// [`PagingError::Arithmetic`] if the range leaves the address space, or
+    /// [`PagingError::NotMapped`] if a page of it is described by nothing.
+    pub fn permit_execution(&mut self, virt: VirtAddr, len: u64) -> Result<(), PagingError> {
+        let pages = check_span(virt, len)?;
+        for index in 0..pages {
+            let page = page_at(virt, index)?;
+            if let Leaf::Absent = self.leaf(page.start_address())? {
+                return Err(PagingError::NotMapped {
+                    virt: page.start_address().as_u64(),
+                });
+            }
+        }
+        for index in 0..pages {
+            let page = page_at(virt, index)?;
+            let Leaf::Mapped { entry, .. } = self.leaf(page.start_address())? else {
+                return Err(PagingError::NotMapped {
+                    virt: page.start_address().as_u64(),
+                });
+            };
+            let at = self.window.ptr::<u64>(entry)?;
+            // SAFETY: `entry` is the frame-aligned address of the quadword a
+            // present leaf occupies in a page table reachable from this space's
+            // root. `leaf` took only transient shared references to that table
+            // and `&mut self` is exclusive, so no other reference is live. One
+            // aligned quadword is read and written as one access, clearing one
+            // permission bit and leaving the address, cache type and every other
+            // flag untouched.
+            let value = unsafe { at.as_ptr().read_volatile() };
+            let permitted = value & !PageTableFlags::NO_EXECUTE.bits();
+            // SAFETY: as above; the value written is again one aligned quadword
+            // of the same entry.
+            unsafe { at.as_ptr().write_volatile(permitted) };
+            tlb::flush(page.start_address());
+        }
+        Ok(())
+    }
+
     /// Makes this space the active one.
     ///
     /// # Safety
@@ -786,7 +849,7 @@ impl AddressSpace {
     /// second says the answer is unknown rather than negative.
     pub fn translate(&self, virt: VirtAddr) -> Result<PhysAddr, PagingError> {
         match self.leaf(virt)? {
-            Leaf::Mapped { phys, size } => phys_at(
+            Leaf::Mapped { phys, size, .. } => phys_at(
                 phys,
                 virt.as_u64() & (size - 1),
                 "the translation of an address",
@@ -1183,7 +1246,7 @@ impl AddressSpace {
         // The three levels a walk can stop early at, either because nothing is
         // described or because a large page describes it here.
         for level in [Level::Pml4, Level::Pdpt, Level::Pd] {
-            let Some(entry) = self.entry(phys, virt, level)? else {
+            let Some((entry, at)) = self.entry(phys, virt, level)? else {
                 return Ok(Leaf::Absent);
             };
             if entry.flags().contains(PageTableFlags::HUGE_PAGE) {
@@ -1197,6 +1260,7 @@ impl AddressSpace {
                     Some(size) => Ok(Leaf::Mapped {
                         phys: entry.addr(),
                         size,
+                        entry: at,
                     }),
                 };
             }
@@ -1206,20 +1270,26 @@ impl AddressSpace {
         // than a size, so a present entry here is always a 4 KiB leaf.
         Ok(self
             .entry(phys, virt, Level::Pt)?
-            .map_or(Leaf::Absent, |entry| Leaf::Mapped {
+            .map_or(Leaf::Absent, |(entry, at)| Leaf::Mapped {
                 phys: entry.addr(),
                 size: FRAME_SIZE,
+                entry: at,
             }))
     }
 
     /// The present entry `virt` selects in the table at `phys`, or `None` if it
-    /// describes nothing.
+    /// describes nothing, together with where that entry lives.
     fn entry(
         &self,
         phys: PhysAddr,
         virt: VirtAddr,
         level: Level,
-    ) -> Result<Option<PageTableEntry>, PagingError> {
+    ) -> Result<Option<(PageTableEntry, PhysAddr)>, PagingError> {
+        let at = phys_at(
+            phys,
+            as_u64(level.index_of(virt) * size_of::<u64>()),
+            "the address of a page table entry",
+        )?;
         let table =
             self.window
                 .ptr::<PageTable>(phys)
@@ -1235,7 +1305,7 @@ impl AddressSpace {
         Ok(entry
             .flags()
             .contains(PageTableFlags::PRESENT)
-            .then_some(entry))
+            .then_some((entry, at)))
     }
 
     /// What walks this space's direct map without holding the space.
@@ -1408,13 +1478,15 @@ impl DirectWalk {
 /// What a walk of the hierarchy found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Leaf {
-    /// A present leaf entry, with the physical base it names and the number of
-    /// bytes its page covers.
+    /// A present leaf entry, with the physical base it names, the number of
+    /// bytes its page covers, and where its entry itself lives.
     Mapped {
         /// Physical base of the page.
         phys: PhysAddr,
         /// Bytes the page covers.
         size: u64,
+        /// Physical address of the leaf entry in its page table.
+        entry: PhysAddr,
     },
     /// Nothing describes the address.
     Absent,
