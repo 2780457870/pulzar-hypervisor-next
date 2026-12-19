@@ -63,13 +63,12 @@
 //! The crate is safe to use from any number of cores. The chosen backend sits
 //! behind a spinlock that is held for one whole log line at a time, so
 //! concurrent records come out intact instead of interleaved byte-by-byte.
-//! The lock is only ever acquired with interrupts disabled on the acquiring
-//! core (and the interrupt flag restored afterwards), so a handler that logs
-//! cannot deadlock against a lock its own core was holding when the
-//! interrupt arrived. Non-maskable interrupts are the exception, and so is
-//! anything else masking cannot hold off — a machine check, a fault: those
-//! must not log, and [`emergency`] is what they write through instead, taking
-//! no lock at all. Initialization is claimed atomically: a second
+//! A caller with interrupts enabled can service a shootdown while waiting
+//! for the lock or writing a slow line. A caller with interrupts masked
+//! drops its record if the lock is busy, since it may have interrupted the
+//! writer on this processor. Non-maskable interrupts, machine checks and
+//! faults use [`emergency`], which takes no lock. Initialization is claimed
+//! atomically: a second
 //! [`init`] — from the same core or a racing one — fails with a clear error
 //! instead of reconfiguring the port underneath whoever is using it.
 //! Nothing here allocates.
@@ -90,9 +89,9 @@ use core::{
 };
 
 use log::{LevelFilter, Log, Metadata, Record};
-use spin::Mutex;
 #[cfg(feature = "efifb")]
 use spin::Once;
+use spin::{Mutex, MutexGuard};
 use thiserror::Error;
 use x86_64::instructions::interrupts;
 
@@ -400,6 +399,15 @@ pub fn retire_screen() {
 /// acquisition.
 struct SerialLogger;
 
+/// Acquires the writer without changing the calling processor's interrupt flag.
+fn lock_output(interruptible: bool) -> Option<MutexGuard<'static, Option<Output>>> {
+    if interruptible {
+        Some(OUTPUT.lock())
+    } else {
+        OUTPUT.try_lock()
+    }
+}
+
 /// A log record's elapsed-time prefix, in nanoseconds since clock startup.
 struct Uptime(Option<u64>);
 
@@ -438,28 +446,19 @@ impl Log for SerialLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
-        // Interrupts stay disabled on this core for the whole line, so an
-        // interrupt handler that logs can never spin on a lock this core
-        // already holds.
-        interrupts::without_interrupts(|| {
-            let mut output = OUTPUT.lock();
-            if let Some(output) = output.as_mut() {
-                // Formatting straight into the locked writer keeps the whole
-                // line — prefix, message, newline — contiguous on the wire
-                // even when several cores log at once. The writer itself
-                // cannot fail; an `Err` could only come from a broken
-                // `Display` impl among the record's arguments, and there is
-                // nowhere to report it from inside the logger.
-                let _ = writeln!(
-                    output,
-                    "[{}] [{} {}] {}",
-                    Uptime::now(),
-                    record.level(),
-                    record.target(),
-                    record.args()
-                );
-            }
-        });
+        let Some(mut guard) = lock_output(interrupts::are_enabled()) else {
+            return;
+        };
+        if let Some(output) = guard.as_mut() {
+            let _ = writeln!(
+                output,
+                "[{}] [{} {}] {}",
+                Uptime::now(),
+                record.level(),
+                record.target(),
+                record.args()
+            );
+        }
     }
 
     fn flush(&self) {}
@@ -467,11 +466,19 @@ impl Log for SerialLogger {
 
 #[cfg(test)]
 mod tests {
-    //! Uptime prefix formatting.
+    //! Interrupt-time logging and uptime prefix formatting.
 
     extern crate std;
 
-    use super::Uptime;
+    use super::{Uptime, lock_output};
+
+    #[test]
+    fn an_interrupt_can_log_again_after_the_writer_finishes() {
+        let writer = lock_output(true).unwrap();
+        assert!(lock_output(false).is_none());
+        drop(writer);
+        assert!(lock_output(false).is_some());
+    }
 
     #[test]
     fn uptime_uses_zero_before_clock_startup() {

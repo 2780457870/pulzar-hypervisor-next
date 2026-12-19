@@ -60,9 +60,8 @@ use crate::PagingError;
 /// Enables `EFER.NXE` so the no-execute bit in page tables is honoured rather
 /// than reserved.
 ///
-/// Idempotent, and the already-enabled case does not write: `WRMSR` to `EFER`
-/// is a serializing operation that also invalidates cached translations, and
-/// every processor runs this on its way up.
+/// Firmware may leave NXE enabled while masking the NX feature in `CPUID`.
+/// Only a processor that needs to enable NXE must advertise support for it.
 ///
 /// # Errors
 ///
@@ -70,11 +69,11 @@ use crate::PagingError;
 /// `NX`, which would leave every mapping this crate marks non-executable
 /// executable instead.
 pub fn enable_no_execute() -> Result<(), PagingError> {
-    if !processor::features().contains(Features::NO_EXECUTE) {
-        return Err(PagingError::NoExecuteUnsupported);
-    }
     if Efer::read().contains(EferFlags::NO_EXECUTE_ENABLE) {
         return Ok(());
+    }
+    if !processor::features().contains(Features::NO_EXECUTE) {
+        return Err(PagingError::NoExecuteUnsupported);
     }
     // SAFETY: setting `EFER.NXE` only changes how bit 63 of a page table entry
     // is interpreted, from reserved-must-be-zero to no-execute. The bit was

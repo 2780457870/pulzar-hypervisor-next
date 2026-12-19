@@ -584,11 +584,8 @@ fn run_guest(
 /// more than one processor, and starting them is what an operating system does
 /// with its own startup messages.
 fn ap_main() -> ! {
-    let descriptors = match attach() {
-        Ok((id, descriptors)) => {
-            info!("core: {id} online");
-            descriptors
-        }
+    let (id, descriptors) = match attach() {
+        Ok(attached) => attached,
         Err(error) => {
             error!("core: an application processor could not come up: {error}");
             crash::stop(Cause::Stopped(&error), Context::NONE)
@@ -603,6 +600,7 @@ fn ap_main() -> ! {
         error!("core: an application processor could not take interrupts: {error}");
         crash::stop(Cause::Stopped(&error), Context::NONE)
     }
+    info!("core: {id} online");
     match join_guest() {
         // `join_guest` only ever returns by failing; its success type is
         // uninhabited.

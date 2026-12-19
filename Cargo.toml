@@ -299,8 +299,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_System_Memory"] }
 
 # Property tests with shrinking, for the host tests of the layers that decode
 # bytes a guest or a device wrote: they must neither panic on any input nor
-# disagree with a plain reference.
-proptest = "1.12.0"
+# disagree with a plain reference. The tests run in-process. The optional
+# fork runner pulls in rustix, enabling bitflags/std in all-target UEFI checks.
+proptest = { version = "1.12.0", default-features = false, features = ["std", "bit-set"] }
 
 # Zero-warnings policy: every rustc warning and all of
 # clippy::pedantic are hard errors. Exceptions only as narrowly scoped

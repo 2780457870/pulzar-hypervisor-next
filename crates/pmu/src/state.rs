@@ -38,6 +38,7 @@
 //!   level is chosen through the global control where the machine has one, one
 //!   write for all of them. The retired-instructions counter has no qualifier
 //!   at all, so it is held here across every exit and given back at the entry.
+//!   If HWCR locks that counter, it stays in hardware and counts natively.
 //! - **The control block.** Where the processor keeps a guest's counters for
 //!   it, it swaps them, the retired-instructions counter included, at every
 //!   entry and exit. That needs the interrupt they raise delivered into the
@@ -65,8 +66,8 @@ pub(crate) struct Pmu {
     selectors: [Selector; COUNTERS],
     /// The global control as the guest wrote it.
     global: u64,
-    /// Whether the guest enabled the retired-instructions counter.
-    instructions: bool,
+    /// How this processor lets the retired-instructions counter be used.
+    instructions: IrPerf,
     /// Where the counters are.
     location: Location,
     /// The level the machine's counters are armed for, which is the level of
@@ -94,6 +95,34 @@ enum Location {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fault;
 
+/// Whether software can save and restore the retired-instructions counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IrPerf {
+    Disabled,
+    Counting,
+    ReadOnly,
+}
+
+impl IrPerf {
+    fn from_hwcr(value: u64) -> Self {
+        if value & EFF_FREQ_READ_ONLY_LOCK != 0 {
+            Self::ReadOnly
+        } else if value & IRPERF_ENABLE != 0 {
+            Self::Counting
+        } else {
+            Self::Disabled
+        }
+    }
+
+    /// A lock set outside this processor's last HWCR access can also refuse
+    /// the restore. In that case subsequent entries leave the counter alone.
+    fn restore(&mut self, write: impl FnOnce() -> bool) {
+        if *self != Self::ReadOnly && !write() {
+            *self = Self::ReadOnly;
+        }
+    }
+}
+
 impl Pmu {
     /// Takes over the counters as this processor's firmware left them: the
     /// selects and the global control are the guest's from here on, and the
@@ -111,8 +140,11 @@ impl Pmu {
             } else {
                 0
             },
-            instructions: machine.instructions()
-                && hardware::read(machine, Register::Configuration) & IRPERF_ENABLE != 0,
+            instructions: if machine.instructions() {
+                IrPerf::from_hwcr(hardware::read(machine, Register::Configuration))
+            } else {
+                IrPerf::Disabled
+            },
             location: Location::Registers,
             level: Level::Guest,
             svme: false,
@@ -126,7 +158,7 @@ impl Pmu {
     /// Whether an exit has anything to take in: the guest's
     /// retired-instructions count, which only the registers can hold.
     pub(crate) fn holding(&self) -> bool {
-        self.location == Location::Registers && self.instructions
+        self.location == Location::Registers && self.instructions == IrPerf::Counting
     }
 
     /// Prepares the entry `vcpu` is about to make, for a guest whose
@@ -143,14 +175,14 @@ impl Pmu {
         if level == Level::Inner {
             self.nested = true;
         }
-        let location = location(machine, level, accelerated, self.nested);
+        let location = location(machine, level, accelerated, self.nested, self.instructions);
         if location != self.location {
             self.relocate(machine, vcpu, location, level, svme);
         } else if (level, svme) != (self.level, self.svme) {
             self.rearm(machine, vcpu, level, svme);
         }
         if let Some(count) = self.retired.take() {
-            hardware::write(machine, Register::Instructions, count);
+            self.restore_instructions(machine, count);
         }
     }
 
@@ -284,22 +316,42 @@ impl Pmu {
         Ok(())
     }
 
-    /// Stores a write of the hardware configuration register, which is the
-    /// machine's own and only watched here for the bit that enables the
-    /// retired-instructions counter.
+    /// Re-reads the enable and lock bits after the machine accepts the write.
     fn write_configuration(&mut self, machine: &Machine, value: u64) -> Result<(), Fault> {
         probe::write(hardware::HARDWARE_CONFIGURATION, value).map_err(|_| Fault)?;
-        let enabled = value & IRPERF_ENABLE != 0;
-        if enabled != self.instructions && self.location == Location::Registers {
-            if enabled {
-                // It was not counting, so it holds the guest's count still.
-                self.retired = Some(hardware::read(machine, Register::Instructions));
-            } else if let Some(count) = self.retired.take() {
-                hardware::write(machine, Register::Instructions, count);
+        let control = hardware::read(machine, Register::Configuration);
+        if let Some(count) =
+            self.configure_instructions(control, || hardware::read(machine, Register::Instructions))
+        {
+            self.restore_instructions(machine, count);
+        }
+        Ok(())
+    }
+
+    /// Returns the held count to restore when counting stops on a writable
+    /// register.
+    fn configure_instructions(&mut self, control: u64, read: impl FnOnce() -> u64) -> Option<u64> {
+        let next = IrPerf::from_hwcr(control);
+        if self.instructions != next {
+            self.instructions = next;
+            match next {
+                IrPerf::ReadOnly => self.retired = None,
+                IrPerf::Counting if self.location == Location::Registers => {
+                    self.retired = Some(read());
+                }
+                IrPerf::Disabled if self.location == Location::Registers => {
+                    return self.retired.take();
+                }
+                _ => {}
             }
         }
-        self.instructions = enabled;
-        Ok(())
+        None
+    }
+
+    /// Restores a saved count if this processor still permits the write.
+    fn restore_instructions(&mut self, machine: &Machine, count: u64) {
+        self.instructions
+            .restore(|| hardware::accepts(machine, Register::Instructions, count));
     }
 
     /// The counters qualified to count at the level the machine is armed for,
@@ -445,10 +497,10 @@ impl Pmu {
                     hardware::write(machine, Register::StatusSet, status & STATUS);
                 }
                 if machine.instructions() {
-                    if self.instructions {
+                    if self.instructions == IrPerf::Counting {
                         self.retired = Some(retired);
                     } else {
-                        hardware::write(machine, Register::Instructions, retired);
+                        self.restore_instructions(machine, retired);
                     }
                 }
                 self.program_registers(machine);
@@ -530,8 +582,21 @@ pub(crate) fn intercepted(machine: &Machine) -> impl Iterator<Item = u32> {
 
 /// Where counters may reside for this entry. Without a delivery path that
 /// carries hardware overflows directly to this guest, block mode loses PMIs.
-fn location(machine: &Machine, level: Level, accelerated: bool, nested: bool) -> Location {
-    if machine.virtualized() && level == Level::Guest && accelerated && !nested {
+/// The block swaps `IRPerfCount` along with the other counters, so a locked
+/// counter requires register mode even when delivery is available.
+fn location(
+    machine: &Machine,
+    level: Level,
+    accelerated: bool,
+    nested: bool,
+    instructions: IrPerf,
+) -> Location {
+    if machine.virtualized()
+        && level == Level::Guest
+        && accelerated
+        && !nested
+        && instructions != IrPerf::ReadOnly
+    {
         Location::Block
     } else {
         Location::Registers
@@ -543,6 +608,10 @@ const LEGACY_SELECTS: usize = 4;
 
 /// `HWCR[IRPerfEn]`, which enables the retired-instructions counter.
 const IRPERF_ENABLE: u64 = 1 << 30;
+
+/// `HWCR[EffFreqReadOnlyLock]` makes software writes to `IRPerfCount` raise
+/// `#GP`.
+const EFF_FREQ_READ_ONLY_LOCK: u64 = 1 << 27;
 
 /// `PerfCntGlobalStatus[PMCF]`: the counters are frozen.
 const FROZEN: u64 = 1 << 59;
@@ -559,7 +628,10 @@ mod tests {
     use alloc::vec::Vec;
     use core::cell::{Cell, RefCell};
 
-    use super::{Answered, Fault, Location, Pmu, claims, intercepted, location};
+    use super::{
+        Answered, EFF_FREQ_READ_ONLY_LOCK, Fault, IRPERF_ENABLE, IrPerf, Location, Pmu, claims,
+        intercepted, location,
+    };
     use crate::{
         hardware,
         machine::{COUNTERS, Facilities, Machine},
@@ -578,7 +650,7 @@ mod tests {
         Pmu {
             selectors: [Selector::new(); COUNTERS],
             global: 0,
-            instructions: false,
+            instructions: IrPerf::Disabled,
             location,
             level,
             svme,
@@ -678,7 +750,8 @@ mod tests {
                         let expected =
                             virtualized && level == Level::Guest && accelerated && !nested;
                         assert_eq!(
-                            location(&machine, level, accelerated, nested) == Location::Block,
+                            location(&machine, level, accelerated, nested, IrPerf::Disabled)
+                                == Location::Block,
                             expected
                         );
                     }
@@ -691,10 +764,56 @@ mod tests {
     fn exits_take_in_the_instruction_count_only_where_the_registers_hold_it() {
         let mut pmu = pmu(Location::Registers, Level::Guest, false);
         assert!(!pmu.holding());
-        pmu.instructions = true;
+        pmu.instructions = IrPerf::Counting;
         assert!(pmu.holding());
         pmu.location = Location::Block;
         assert!(!pmu.holding());
+    }
+
+    #[test]
+    fn locking_irperf_discards_a_pending_restore_and_keeps_the_counter_native() {
+        let machine = machine(COUNTERS, Facilities::INSTRUCTIONS | Facilities::VIRTUALIZED);
+        for enabled in [0, IRPERF_ENABLE] {
+            let mut pmu = pmu(Location::Registers, Level::Guest, false);
+            assert_eq!(pmu.configure_instructions(IRPERF_ENABLE, || 18), None);
+            assert_eq!(pmu.retired, Some(18));
+            assert_eq!(
+                pmu.configure_instructions(EFF_FREQ_READ_ONLY_LOCK | enabled, || unreachable!()),
+                None
+            );
+            assert_eq!(pmu.instructions, IrPerf::ReadOnly);
+            assert_eq!(pmu.retired, None);
+            assert!(!pmu.holding());
+            assert_eq!(
+                location(&machine, Level::Guest, true, false, pmu.instructions),
+                Location::Registers
+            );
+        }
+    }
+
+    #[test]
+    fn stopping_an_unlocked_counter_restores_its_held_count_once() {
+        let mut pmu = pmu(Location::Registers, Level::Guest, false);
+        assert_eq!(pmu.configure_instructions(IRPERF_ENABLE, || 18), None);
+        assert_eq!(
+            pmu.configure_instructions(IRPERF_ENABLE, || unreachable!()),
+            None
+        );
+        assert_eq!(pmu.configure_instructions(0, || unreachable!()), Some(18));
+        assert_eq!(pmu.configure_instructions(0, || unreachable!()), None);
+    }
+
+    #[test]
+    fn a_read_only_counter_is_never_retried() {
+        let mut locked = IrPerf::from_hwcr(EFF_FREQ_READ_ONLY_LOCK | IRPERF_ENABLE);
+        locked.restore(|| panic!("write to firmware-locked counter"));
+
+        let mut writable = IrPerf::from_hwcr(IRPERF_ENABLE);
+        writable.restore(|| true);
+        assert_eq!(writable, IrPerf::Counting);
+        writable.restore(|| false);
+        assert_eq!(writable, IrPerf::ReadOnly);
+        writable.restore(|| panic!("retry after a refused write"));
     }
 
     #[test]
